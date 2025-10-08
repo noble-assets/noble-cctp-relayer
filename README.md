@@ -104,4 +104,4 @@ abigen --abi ethereum/abi/MessageTransmitter.json --pkg contracts- --type Messag
 
 [USDC faucet](https://faucet.circle.com)
 
-[Circle Docs/Contract Addresses](https://developers.circle.com/stablecoins/docs/evm-smart-contracts)
+[Circle Docs/Contract Addresses](https://developers.circle.com/cctp/v1/evm-smart-contracts)
