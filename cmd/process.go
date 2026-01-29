@@ -19,6 +19,7 @@ import (
 	"github.com/strangelove-ventures/noble-cctp-relayer/ethereum"
 	"github.com/strangelove-ventures/noble-cctp-relayer/noble"
 	"github.com/strangelove-ventures/noble-cctp-relayer/relayer"
+	"github.com/strangelove-ventures/noble-cctp-relayer/solana"
 	"github.com/strangelove-ventures/noble-cctp-relayer/types"
 )
 
@@ -122,6 +123,13 @@ func Start(a *AppState) *cobra.Command {
 				registeredDomains[c.Domain()] = c
 			}
 
+			// Start Fast Transfer allowance monitor (v2 only)
+			var domains []types.Domain
+			for domain := range registeredDomains {
+				domains = append(domains, domain)
+			}
+			circle.StartAllowanceMonitor(cmd.Context(), cfg.Circle, logger, domains, metrics)
+
 			// spin up Processor worker pool
 			for i := 0; i < int(cfg.ProcessorWorkerCount); i++ {
 				go StartProcessor(cmd.Context(), a, registeredDomains, processingQueue, sequenceMap, metrics)
@@ -173,10 +181,16 @@ func StartProcessor(
 
 		var broadcastMsgs = make(map[types.Domain][]*types.MessageState)
 		var requeue bool
+
+		apiVersion, apiErr := cfg.Circle.GetAPIVersion()
+		if apiErr != nil {
+			logger.Debug("Failed to get API version", "error", apiErr)
+		}
+
 		for _, msg := range tx.Msgs {
 			// if a filter's condition is met, mark as filtered
 			if FilterDisabledCCTPRoutes(cfg, logger, msg) ||
-				filterInvalidDestinationCallers(registeredDomains, logger, msg) ||
+				filterInvalidDestinationCallers(registeredDomains, logger, msg, cfg.DestinationCallerOnly) ||
 				filterLowTransfers(cfg, logger, msg) {
 				State.Mu.Lock()
 				msg.Status = types.Filtered
@@ -185,7 +199,7 @@ func StartProcessor(
 
 			// if the message is burned or pending, check for an attestation
 			if msg.Status == types.Created || msg.Status == types.Pending {
-				response := circle.CheckAttestation(cfg.Circle.AttestationBaseURL, logger, msg.IrisLookupID, msg.SourceTxHash, msg.SourceDomain, msg.DestDomain)
+				response := circle.CheckAttestation(cfg.Circle, logger, msg.IrisLookupID, msg.SourceTxHash, msg.SourceDomain, msg.DestDomain)
 
 				switch {
 				case response == nil:
@@ -206,14 +220,53 @@ func StartProcessor(
 					continue
 				case response.Status == "complete":
 					logger.Debug("Attestation is complete for 0x" + msg.IrisLookupID + ".")
+
+					// Update state under lock
 					State.Mu.Lock()
 					msg.Status = types.Attested
 					msg.Attestation = response.Attestation
 					msg.Updated = time.Now()
-					broadcastMsgs[msg.DestDomain] = append(broadcastMsgs[msg.DestDomain], msg)
 					State.Mu.Unlock()
+
+					// Fetch message details for Fast Transfer expiration tracking
+					if apiVersion == types.APIVersionV2 {
+						msgResp, err := circle.GetAttestationV2Message(
+							cfg.Circle.AttestationBaseURL, logger, msg.SourceTxHash, msg.SourceDomain)
+						if err != nil {
+							logger.Debug("Failed to fetch v2 message details", "error", err, "txHash", msg.SourceTxHash)
+						} else if msgResp != nil {
+							State.Mu.Lock()
+							msg.CctpVersion = msgResp.CctpVersion
+							msg.ExpirationBlock = circle.ParseExpirationBlock(msgResp.ExpirationBlock)
+							State.Mu.Unlock()
+						}
+					}
+
+					broadcastMsgs[msg.DestDomain] = append(broadcastMsgs[msg.DestDomain], msg)
 				default:
 					logger.Error("Attestation failed for unknown reason for 0x" + msg.IrisLookupID + ".  Status: " + response.Status)
+				}
+			}
+
+			// Handle expired Fast Transfer attestations (v2 only)
+			if apiVersion == types.APIVersionV2 && msg.Status == types.Attested && msg.ExpirationBlock > 0 {
+				if destChain, ok := registeredDomains[msg.DestDomain]; ok {
+					result, err := circle.HandleExpiringAttestation(msg, cfg.Circle, destChain.LatestBlock(), logger)
+					if err != nil {
+						logger.Error("Re-attestation handling failed", "nonce", msg.Nonce, "error", err)
+					}
+
+					circle.ApplyReattestResult(State, msg, result)
+
+					if result.RemoveFromQueue {
+						circle.RemoveMessageFromQueue(broadcastMsgs, msg)
+						requeue = true
+						continue
+					}
+
+					if result.ExhaustedRetries {
+						continue
+					}
 				}
 			}
 		}
@@ -271,23 +324,31 @@ func FilterDisabledCCTPRoutes(cfg *types.Config, logger log.Logger, msg *types.M
 	return true
 }
 
-// filterInvalidDestinationCallers returns true if the minter is not the destination caller for the specified domain
-func filterInvalidDestinationCallers(registeredDomains map[types.Domain]types.Chain, logger log.Logger, msg *types.MessageState) bool {
+// filterInvalidDestinationCallers filters messages based on destination caller matching
+func filterInvalidDestinationCallers(registeredDomains map[types.Domain]types.Chain, logger log.Logger, msg *types.MessageState, destinationCallerOnly bool) bool {
 	chain, ok := registeredDomains[msg.DestDomain]
 	if !ok {
 		logger.Error("No chain registered for domain", "domain", msg.DestDomain)
 		return true
 	}
+
 	validCaller, address := chain.IsDestinationCaller(msg.DestinationCaller)
 
+	// Always accept transfers explicitly sent to our minter address
 	if validCaller {
-		// we do not want to filter this message if valid caller
 		return false
 	}
 
-	logger.Info(fmt.Sprintf("Filtered tx %s from %d to %d due to destination caller: %s)",
-		msg.SourceTxHash, msg.SourceDomain, msg.DestDomain, address))
-	return true
+	// destination-caller-only: reject all non-matching callers
+	// permissionless (default): accept 0x000...000, reject explicit mismatches
+	shouldFilter := destinationCallerOnly || address != ""
+
+	if shouldFilter {
+		logger.Info(fmt.Sprintf("Filtered tx %s from %d to %d: destination caller mismatch: %s",
+			msg.SourceTxHash, msg.SourceDomain, msg.DestDomain, address))
+	}
+
+	return shouldFilter
 }
 
 // filterLowTransfers returns true if the amount being transferred to the destination chain is lower than the min-mint-amount configured
@@ -309,13 +370,15 @@ func filterLowTransfers(cfg *types.Config, logger log.Logger, msg *types.Message
 		minBurnAmount = nobleCfg.MinMintAmount
 	} else {
 		for _, chain := range cfg.Chains {
-			c, ok := chain.(*ethereum.ChainConfig)
-			if !ok {
-				// noble chain, handled above
-				continue
-			}
-			if c.Domain == msg.DestDomain {
-				minBurnAmount = c.MinMintAmount
+			switch c := chain.(type) {
+			case *ethereum.ChainConfig:
+				if c.Domain == msg.DestDomain {
+					minBurnAmount = c.MinMintAmount
+				}
+			case *solana.ChainConfig:
+				if c.Domain == msg.DestDomain {
+					minBurnAmount = c.MinMintAmount
+				}
 			}
 		}
 	}
