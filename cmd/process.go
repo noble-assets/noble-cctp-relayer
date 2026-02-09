@@ -8,16 +8,13 @@ import (
 	"strconv"
 	"time"
 
-	cctptypes "github.com/circlefin/noble-cctp/x/cctp/types"
 	"github.com/gin-gonic/gin"
 	"github.com/spf13/cobra"
 
 	"cosmossdk.io/log"
-	"cosmossdk.io/math"
 
 	"github.com/strangelove-ventures/noble-cctp-relayer/circle"
-	"github.com/strangelove-ventures/noble-cctp-relayer/ethereum"
-	"github.com/strangelove-ventures/noble-cctp-relayer/noble"
+	"github.com/strangelove-ventures/noble-cctp-relayer/filters"
 	"github.com/strangelove-ventures/noble-cctp-relayer/relayer"
 	"github.com/strangelove-ventures/noble-cctp-relayer/types"
 )
@@ -29,6 +26,9 @@ var State = types.NewStateMap()
 
 // SequenceMap maps the domain -> the equivalent minter account sequence or nonce
 var sequenceMap = types.NewSequenceMap()
+
+// FilterRegistry holds all registered message filters
+var FilterRegistry *types.FilterRegistry
 
 func Start(a *AppState) *cobra.Command {
 	cmd := &cobra.Command{
@@ -122,6 +122,17 @@ func Start(a *AppState) *cobra.Command {
 				registeredDomains[c.Domain()] = c
 			}
 
+			// Start Fast Transfer allowance monitor (v2 only)
+			var domains []types.Domain
+			for domain := range registeredDomains {
+				domains = append(domains, domain)
+			}
+			circle.StartAllowanceMonitor(cmd.Context(), cfg.Circle, logger, domains, metrics)
+
+			if err := initializeFilters(cmd.Context(), cfg, logger, registeredDomains); err != nil {
+				return fmt.Errorf("failed to initialize filters: %w", err)
+			}
+
 			// spin up Processor worker pool
 			for i := 0; i < int(cfg.ProcessorWorkerCount); i++ {
 				go StartProcessor(cmd.Context(), a, registeredDomains, processingQueue, sequenceMap, metrics)
@@ -136,6 +147,12 @@ func Start(a *AppState) *cobra.Command {
 				err := c.CloseClients()
 				if err != nil {
 					logger.Error("Error closing clients", "error", err)
+				}
+			}
+
+			if FilterRegistry != nil {
+				if err := FilterRegistry.Close(); err != nil {
+					logger.Error("Error closing filter registry", "error", err)
 				}
 			}
 
@@ -168,24 +185,54 @@ func StartProcessor(
 			tx, _ = State.Load(dequeuedTx.TxHash)
 			for _, msg := range tx.Msgs {
 				msg.Status = types.Created
+				if metrics != nil {
+					metrics.IncAttestation("observed", fmt.Sprint(msg.SourceDomain), fmt.Sprint(msg.DestDomain))
+				}
 			}
 		}
 
 		var broadcastMsgs = make(map[types.Domain][]*types.MessageState)
 		var requeue bool
+
+		apiVersion, apiErr := cfg.Circle.GetAPIVersion()
+		if apiErr != nil {
+			logger.Debug("Failed to get API version", "error", apiErr)
+		}
+
 		for _, msg := range tx.Msgs {
-			// if a filter's condition is met, mark as filtered
-			if FilterDisabledCCTPRoutes(cfg, logger, msg) ||
-				filterInvalidDestinationCallers(registeredDomains, logger, msg) ||
-				filterLowTransfers(cfg, logger, msg) {
+			srcDomain := fmt.Sprint(msg.SourceDomain)
+			destDomain := fmt.Sprint(msg.DestDomain)
+
+			// Run all filters through the filter registry
+			shouldFilter := false
+			var filterReason string
+
+			if FilterRegistry != nil {
+				filtered, reason := FilterRegistry.Filter(ctx, msg)
+				if filtered {
+					shouldFilter = true
+					filterReason = reason
+				}
+			}
+
+			// Mark as filtered if any filter matched
+			if shouldFilter {
 				State.Mu.Lock()
+				prevStatus := msg.Status
 				msg.Status = types.Filtered
 				State.Mu.Unlock()
+				// Only increment metric on first transition to filtered
+				if metrics != nil && prevStatus != types.Filtered {
+					metrics.IncAttestation("filtered", srcDomain, destDomain)
+				}
+				if filterReason != "" {
+					logger.Info("Message filtered", "tx", msg.SourceTxHash, "reason", filterReason)
+				}
 			}
 
 			// if the message is burned or pending, check for an attestation
 			if msg.Status == types.Created || msg.Status == types.Pending {
-				response := circle.CheckAttestation(cfg.Circle.AttestationBaseURL, logger, msg.IrisLookupID, msg.SourceTxHash, msg.SourceDomain, msg.DestDomain)
+				response := circle.CheckAttestation(cfg.Circle, logger, msg.IrisLookupID, msg.SourceTxHash, msg.SourceDomain, msg.DestDomain)
 
 				switch {
 				case response == nil:
@@ -198,6 +245,10 @@ func StartProcessor(
 					msg.Status = types.Pending
 					msg.Updated = time.Now()
 					State.Mu.Unlock()
+					if metrics != nil {
+						metrics.IncAttestation("pending", srcDomain, destDomain)
+						metrics.IncPending(srcDomain, destDomain)
+					}
 					requeue = true
 					continue
 				case response.Status == "pending_confirmations":
@@ -206,14 +257,63 @@ func StartProcessor(
 					continue
 				case response.Status == "complete":
 					logger.Debug("Attestation is complete for 0x" + msg.IrisLookupID + ".")
+
+					// Update state under lock
 					State.Mu.Lock()
+					prevStatus := msg.Status
 					msg.Status = types.Attested
 					msg.Attestation = response.Attestation
 					msg.Updated = time.Now()
-					broadcastMsgs[msg.DestDomain] = append(broadcastMsgs[msg.DestDomain], msg)
 					State.Mu.Unlock()
+					if metrics != nil {
+						metrics.IncAttestation("complete", srcDomain, destDomain)
+						if prevStatus == types.Pending {
+							metrics.DecPending(srcDomain, destDomain)
+						}
+					}
+
+					// Fetch message details for Fast Transfer expiration tracking
+					if apiVersion == types.APIVersionV2 {
+						msgResp, err := circle.GetAttestationV2Message(
+							cfg.Circle.AttestationBaseURL, logger, msg.SourceTxHash, msg.SourceDomain)
+						if err != nil {
+							logger.Debug("Failed to fetch v2 message details", "error", err, "txHash", msg.SourceTxHash)
+						} else if msgResp != nil {
+							State.Mu.Lock()
+							msg.CctpVersion = msgResp.CctpVersion
+							msg.ExpirationBlock = circle.ParseExpirationBlock(msgResp.ExpirationBlock)
+							State.Mu.Unlock()
+						}
+					}
+
+					broadcastMsgs[msg.DestDomain] = append(broadcastMsgs[msg.DestDomain], msg)
 				default:
 					logger.Error("Attestation failed for unknown reason for 0x" + msg.IrisLookupID + ".  Status: " + response.Status)
+					if metrics != nil {
+						metrics.IncAttestation("failed", srcDomain, destDomain)
+					}
+				}
+			}
+
+			// Handle expired Fast Transfer attestations (v2 only)
+			if apiVersion == types.APIVersionV2 && msg.Status == types.Attested && msg.ExpirationBlock > 0 {
+				if destChain, ok := registeredDomains[msg.DestDomain]; ok {
+					result, err := circle.HandleExpiringAttestation(msg, cfg.Circle, destChain.LatestBlock(), logger)
+					if err != nil {
+						logger.Error("Re-attestation handling failed", "nonce", msg.Nonce, "error", err)
+					}
+
+					circle.ApplyReattestResult(State, msg, result)
+
+					if result.RemoveFromQueue {
+						circle.RemoveMessageFromQueue(broadcastMsgs, msg)
+						requeue = true
+						continue
+					}
+
+					if result.ExhaustedRetries {
+						continue
+					}
 				}
 			}
 		}
@@ -238,6 +338,14 @@ func StartProcessor(
 				msg.Updated = time.Now()
 			}
 			State.Mu.Unlock()
+
+			if metrics != nil {
+				for _, msg := range msgs {
+					srcDomain := fmt.Sprint(msg.SourceDomain)
+					destDomain := fmt.Sprint(domain)
+					metrics.IncAttestation("minted", srcDomain, destDomain)
+				}
+			}
 		}
 
 		// requeue txs, ensure not to exceed retry limit
@@ -253,86 +361,61 @@ func StartProcessor(
 	}
 }
 
-// filterDisabledCCTPRoutes returns true if we haven't enabled relaying from a source domain to a destination domain
-func FilterDisabledCCTPRoutes(cfg *types.Config, logger log.Logger, msg *types.MessageState) bool {
-	val, ok := cfg.EnabledRoutes[msg.SourceDomain]
-	if !ok {
-		logger.Info(fmt.Sprintf("Filtered tx %s because relaying from %d to %d is not enabled",
-			msg.SourceTxHash, msg.SourceDomain, msg.DestDomain))
-		return !ok
+// initializeFilters creates and initializes the filter registry with configured filters
+func initializeFilters(ctx context.Context, cfg *types.Config, logger log.Logger, registeredDomains map[types.Domain]types.Chain) error {
+	FilterRegistry = types.NewFilterRegistry(logger)
+
+	// Register base filters as plugins
+	routeFilter := filters.NewRouteFilter()
+	if err := routeFilter.Initialize(ctx, map[string]interface{}{
+		"enabled_routes": cfg.EnabledRoutes,
+	}, logger); err != nil {
+		return fmt.Errorf("failed to initialize route filter: %w", err)
 	}
-	for _, dd := range val {
-		if dd == msg.DestDomain {
-			return false
+	FilterRegistry.Register(routeFilter)
+
+	destCallerFilter := filters.NewDestinationCallerFilter()
+	if err := destCallerFilter.Initialize(ctx, map[string]interface{}{
+		"registered_domains":      registeredDomains,
+		"destination_caller_only": cfg.DestinationCallerOnly,
+	}, logger); err != nil {
+		return fmt.Errorf("failed to initialize destination-caller filter: %w", err)
+	}
+	FilterRegistry.Register(destCallerFilter)
+
+	lowTransferFilter := filters.NewLowTransferFilter()
+	if err := lowTransferFilter.Initialize(ctx, map[string]interface{}{
+		"chains": cfg.Chains,
+	}, logger); err != nil {
+		return fmt.Errorf("failed to initialize low-transfer filter: %w", err)
+	}
+	FilterRegistry.Register(lowTransferFilter)
+
+	// Register user-configured filters from config
+	for _, filterCfg := range cfg.Filters {
+		if !filterCfg.Enabled {
+			logger.Debug("Skipping disabled filter", "name", filterCfg.Name)
+			continue
 		}
-	}
-	logger.Info(fmt.Sprintf("Filtered tx %s because relaying from %d to %d is not enabled",
-		msg.SourceTxHash, msg.SourceDomain, msg.DestDomain))
-	return true
-}
 
-// filterInvalidDestinationCallers returns true if the minter is not the destination caller for the specified domain
-func filterInvalidDestinationCallers(registeredDomains map[types.Domain]types.Chain, logger log.Logger, msg *types.MessageState) bool {
-	chain, ok := registeredDomains[msg.DestDomain]
-	if !ok {
-		logger.Error("No chain registered for domain", "domain", msg.DestDomain)
-		return true
-	}
-	validCaller, address := chain.IsDestinationCaller(msg.DestinationCaller)
-
-	if validCaller {
-		// we do not want to filter this message if valid caller
-		return false
-	}
-
-	logger.Info(fmt.Sprintf("Filtered tx %s from %d to %d due to destination caller: %s)",
-		msg.SourceTxHash, msg.SourceDomain, msg.DestDomain, address))
-	return true
-}
-
-// filterLowTransfers returns true if the amount being transferred to the destination chain is lower than the min-mint-amount configured
-func filterLowTransfers(cfg *types.Config, logger log.Logger, msg *types.MessageState) bool {
-	bm, err := new(cctptypes.BurnMessage).Parse(msg.MsgBody)
-	if err != nil {
-		logger.Info("This is not a burn message", "err", err)
-		return true
-	}
-
-	// TODO: not assume that "noble" is domain 4, add "domain" to the noble chain config
-	var minBurnAmount uint64
-	if msg.DestDomain == types.Domain(4) {
-		nobleCfg, ok := cfg.Chains["noble"].(*noble.ChainConfig)
-		if !ok {
-			logger.Info("Chain named 'noble' not found in config, filtering transaction")
-			return true
+		var filter types.MessageFilter
+		switch filterCfg.Name {
+		case "depositor-whitelist":
+			filter = filters.NewDepositorWhitelistFilter()
+		default:
+			logger.Info("Unknown filter type, skipping", "name", filterCfg.Name)
+			continue
 		}
-		minBurnAmount = nobleCfg.MinMintAmount
-	} else {
-		for _, chain := range cfg.Chains {
-			c, ok := chain.(*ethereum.ChainConfig)
-			if !ok {
-				// noble chain, handled above
-				continue
-			}
-			if c.Domain == msg.DestDomain {
-				minBurnAmount = c.MinMintAmount
-			}
+
+		if err := filter.Initialize(ctx, filterCfg.Config, logger); err != nil {
+			return fmt.Errorf("failed to initialize filter %s: %w", filterCfg.Name, err)
 		}
+
+		FilterRegistry.Register(filter)
+		logger.Info("Registered custom filter", "name", filterCfg.Name)
 	}
 
-	if bm.Amount.LT(math.NewIntFromUint64(minBurnAmount)) {
-		logger.Info(
-			"Filtered tx because the transfer amount is less than the minimum allowed amount",
-			"dest domain", msg.DestDomain,
-			"source_domain", msg.SourceDomain,
-			"source_tx", msg.SourceTxHash,
-			"amount", bm.Amount,
-			"min_amount", minBurnAmount,
-		)
-		return true
-	}
-
-	return false
+	return nil
 }
 
 func startAPI(a *AppState) {
